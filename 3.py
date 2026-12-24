@@ -1,6 +1,7 @@
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import mpmath as mp
@@ -74,104 +75,62 @@ def limit_of(expr):
         return None, None
 
 
+PHONE = {"responsive": True, "displayModeBar": False, "scrollZoom": False}
+
+
 def graph(x, series):
     fig = go.Figure()
     for (name, y), color in zip(series, ["#E4572E", "#1F77D0"]):
         fig.add_trace(go.Scatter(x=x, y=y, name=name, mode="markers",
                                  marker=dict(color=color, size=7)))
     fig.update_layout(xaxis_title="n", height=420, legend=dict(orientation="h"))
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(fig, width="stretch", config=PHONE)
 
 
-def llm_explain(provider, base_url, api_key, model, prompt, system, timeout=120):
-    provider = (provider or "Ollama (local)").strip()
+PROVIDERS = {
+    "Groq (free plan)": ("https://api.groq.com/openai/v1/chat/completions",
+                         "openai/gpt-oss-20b", "GROQ_API_KEY"),
+    "OpenRouter (free models)": ("https://openrouter.ai/api/v1/chat/completions",
+                                 "openrouter/free", "OPENROUTER_API_KEY"),
+}
+
+
+def secret(name):
+    """Read a key from Streamlit secrets. Returns "" if none is set."""
     try:
-        if provider == "Ollama (local)":
-            url = base_url.rstrip("/") + "/api/chat"
-            payload = {
-                "model": model,
-                "stream": False,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-            }
-            headers = {"Content-Type": "application/json"}
-        elif provider == "Google AI Studio (Gemini API)":
-            if not api_key.strip():
-                return "__LLM_ERR__:Enter a Gemini API key from Google AI Studio."
-            model_name = (model or "gemini-3.8-flash").strip()
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model_name}:generateContent"
-            )
-            payload = {
-                "system_instruction": {"parts": [{"text": system}]},
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            }
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key.strip(),
-            }
-        else:
-            if not api_key.strip():
-                return "__LLM_ERR__:Enter an API key in the sidebar for cloud providers."
-            endpoint_map = {
-                "Groq (free tier)": "https://api.groq.com/openai/v1/chat/completions",
-                "OpenRouter (free)": "https://openrouter.ai/api/v1/chat/completions",
-            }
-            url = (
-                base_url.strip().rstrip("/")
-                if base_url.strip() and "localhost" not in base_url
-                else endpoint_map[provider]
-            )
-            payload = {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-            }
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key.strip()}",
-            }
+        return st.secrets.get(name, "")
+    except Exception:
+        return ""
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
+
+def llm_explain(provider, api_key, model, prompt, system, timeout=120):
+    url, default_model, key_name = PROVIDERS[provider]
+    key = (api_key or secret(key_name)).strip()
+    if not key:
+        return f"__LLM_ERR__:Add {key_name} in Streamlit secrets, or type a key in the sidebar."
+    payload = {"model": model.strip() or default_model,
+               "messages": [{"role": "system", "content": system},
+                            {"role": "user", "content": prompt}]}
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}",
+               "User-Agent": "sequences-series-tutor/1.0"}
+    try:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-
-        if provider == "Ollama (local)":
-            text_out = data.get("message", {}).get("content", "").strip()
-        elif provider == "Google AI Studio (Gemini API)":
-            candidates = data.get("candidates") or []
-            parts = (
-                (candidates[0].get("content") or {}).get("parts") or []
-                if candidates
-                else []
-            )
-            text_out = "".join(p.get("text", "") for p in parts).strip()
-        else:
-            choices = data.get("choices") or []
-            text_out = (choices[0].get("message", {}).get("content", "") if choices else "").strip()
-        return text_out or None
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, KeyError) as err:
+        return (data["choices"][0]["message"]["content"] or "").strip() or None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError,
+            KeyError, IndexError) as err:
         return f"__LLM_ERR__:{err}"
 
 
 def render_llm_reply(reply):
-    if reply and not reply.startswith(("__OLLAMA_ERR__:", "__LLM_ERR__:")):
+    if reply and not reply.startswith("__LLM_ERR__:"):
         st.markdown(reply)
     else:
-        st.warning("LLM did not respond.")
+        st.warning("The AI model did not respond.")
         if reply:
-            detail = reply.removeprefix("__OLLAMA_ERR__:").removeprefix("__LLM_ERR__:")
-            st.caption(detail)
+            st.caption(reply.removeprefix("__LLM_ERR__:"))
 
 
 def verdict_card(headline, detail, color):
@@ -433,17 +392,17 @@ def play(curves, watch, hlines=(), band=None, xtitle="n", key="th"):
                 fromcurrent=False)
     fig.update_layout(
         height=430, paper_bgcolor="white", plot_bgcolor="white", font=dict(color="#14213d"),
-        margin=dict(l=50, r=20, t=70, b=50), showlegend=True,
-        legend=dict(orientation="h", x=1, xanchor="right", y=1.14),
-        xaxis=dict(title=xtitle, range=[first - 1, last + 1.5], gridcolor="#e5e7eb"),
-        yaxis=dict(range=[low - pad, high + pad], gridcolor="#e5e7eb", zeroline=False),
+        margin=dict(l=35, r=8, t=55, b=110), showlegend=True,
+        legend=dict(orientation="h", x=0, xanchor="left", y=-0.22, yanchor="top"),
+        xaxis=dict(title=xtitle, range=[first - 1, last + 1.5], gridcolor="#e5e7eb", fixedrange=True),
+        yaxis=dict(range=[low - pad, high + pad], gridcolor="#e5e7eb", zeroline=False, fixedrange=True),
         updatemenus=[dict(type="buttons", direction="left", x=0, y=1.18, xanchor="left",
                           buttons=[
                               dict(label="▶ Play", method="animate", args=[None, step]),
                               dict(label="⏸ Pause", method="animate",
                                    args=[[None], dict(mode="immediate",
                                                       frame=dict(duration=0))])])])
-    st.plotly_chart(fig, width="stretch", theme=None, key=key)
+    st.plotly_chart(fig, width="stretch", theme=None, key=key, config=PHONE)
     st.info("**What to watch:** " + watch)
 
 
@@ -981,7 +940,6 @@ SER_TOPICS = {
 
 
 def theory_page():
-    st.markdown(DASH_STYLE, unsafe_allow_html=True)
     symbols = "".join(f'<span class="sym" style="animation-delay:{i * .18:.2f}s">{x}</span>'
                       for i, x in enumerate(["(aₙ)", "→", "L", "∑", "aₙ", "∫", "sup",
                                              "inf", "|r|", "&lt;", "1", "∎"]))
@@ -1006,7 +964,7 @@ def theory_page():
     topics[name]()
 
 
-if st.session_state.get("page", "Dashboard") == "Ollama tutor":
+if st.session_state.get("page", "Dashboard") == "AI tutor":
     st.markdown("""
 <style>
 .banner {background:linear-gradient(270deg,#6A1B9A,#1565C0,#00796B,#C2410C);
@@ -1026,9 +984,13 @@ if st.session_state.get("page", "Dashboard") == "Ollama tutor":
 
 DASH_STYLE = """
 <style>
+@import url('https://fonts.googleapis.com/css2?family=Dancing+Script:wght@700&display=swap');
 [data-testid="stAppViewContainer"] {
-  background: linear-gradient(135deg,#fde2f3,#e2e8ff,#d9f7f0,#fff1d6,#ecdfff);
-  background-size:300% 300%; animation:dashbg 18s ease infinite;}
+  background-color:#fbfcff;
+  background-image:url("MATH_BG"),
+    linear-gradient(rgba(37,99,235,.10) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(37,99,235,.10) 1px,transparent 1px);
+  background-size:360px 360px,24px 24px,24px 24px;}
 [data-testid="stHeader"] {background:transparent;}
 [data-testid="stMain"] :is(h1,h2,h3,h4,p,li,label,.katex,[data-testid="stMetricValue"]) {color:#14213d;}
 [data-testid="stMain"] button[role="tab"] p {font-weight:600;}
@@ -1046,7 +1008,26 @@ DASH_STYLE = """
 @keyframes dashbg {0%,100% {background-position:0% 50%} 50% {background-position:100% 50%}}
 @keyframes bob {0%,100% {transform:translateY(0)} 50% {transform:translateY(-7px)}}
 @media (prefers-reduced-motion: reduce) {
-  .sym, .plate, [data-testid="stAppViewContainer"] {animation:none !important;}}
+  .sym, .plate, .banner, .term {animation:none !important;}}
+[data-testid="stMainBlockContainer"] {background:rgba(255,255,255,.72);}
+[data-testid="stMain"] .banner :is(h1,span) {color:#fff;}
+.katex-display {overflow-x:auto; overflow-y:hidden; padding:.35rem 0;}
+.katex-display > .katex {white-space:nowrap;}
+[data-testid="stMarkdownContainer"] {overflow-wrap:anywhere;}
+[data-testid="stMarkdownContainer"] table {display:block; max-width:100%; overflow-x:auto;}
+[data-testid="stMarkdownContainer"] .katex {max-width:100%; overflow-x:auto; overflow-y:hidden;
+  vertical-align:middle;}
+@media (max-width: 640px) {
+  [data-testid="stMainBlockContainer"] {padding:3.5rem .7rem 2rem;}
+  .plate {padding:1rem .5rem;}
+  .plate h1, .banner h1 {font-size:1.5rem;}
+  .plate p {font-size:.95rem;}
+  .sym {font-size:1.2rem; margin:0 .3rem;}
+  .term {font-size:1rem; margin:0 .15rem;}
+  .defcard {padding:.7rem .8rem;}
+  [data-testid="stMain"] .katex {font-size:1em;}}
+.credit {text-align:center; margin:2rem 0 .5rem; font-family:'Dancing Script',cursive;
+  font-size:1.6rem; line-height:1.5; color:#4a148c;}
 </style>
 """
 
@@ -1106,7 +1087,7 @@ def animate(y, limit, eps, symbol):
     ends.append(count)
     fig = make_subplots(rows=1, cols=2, shared_yaxes=True, column_widths=[0.82, 0.18],
                         horizontal_spacing=0.03,
-                        subplot_titles=(f"{symbol} against n", "Where they collect"))
+                        subplot_titles=(f"{symbol} against n", "Cluster"))
     for col, trace in enumerate(traces(count), start=1):
         fig.add_trace(trace, row=1, col=col)
     fig.frames = [go.Frame(data=traces(k), traces=[0, 1], name=str(k)) for k in ends]
@@ -1127,14 +1108,16 @@ def animate(y, limit, eps, symbol):
                 fromcurrent=False)
     fig.update_layout(
         height=470, showlegend=False, paper_bgcolor="white", plot_bgcolor="white",
-        font=dict(color="#14213d"), margin=dict(l=50, r=20, t=90, b=50),
+        font=dict(color="#14213d"), margin=dict(l=35, r=8, t=90, b=45),
         updatemenus=[dict(type="buttons", direction="left", x=0, y=1.27, xanchor="left",
                           buttons=[
                               dict(label="▶ Play", method="animate", args=[None, play]),
                               dict(label="⏸ Pause", method="animate",
                                    args=[[None], dict(mode="immediate",
                                                       frame=dict(duration=0))])])])
-    st.plotly_chart(fig, width="stretch", theme=None)
+    fig.update_xaxes(fixedrange=True)
+    fig.update_yaxes(fixedrange=True)
+    st.plotly_chart(fig, width="stretch", theme=None, config=PHONE)
 
 
 def explore(table, key, is_series):
@@ -1165,7 +1148,6 @@ def explore(table, key, is_series):
 
 
 def dashboard():
-    st.markdown(DASH_STYLE, unsafe_allow_html=True)
     symbols = "".join(f'<span class="sym" style="animation-delay:{i * .18:.2f}s">{s}</span>'
                       for i, s in enumerate(["∀", "ε", "&gt;", "0", "∃", "N", "∈", "ℕ",
                                              "∑", "∞", "→", "lim"]))
@@ -1204,7 +1186,7 @@ def dashboard():
         explore(SERIES, "ser", True)
 
 
-def ollama_tutor_page(provider, base_url, api_key, model):
+def ai_tutor_page(provider, api_key, model):
     st.subheader("AI analysis tutor (any formula)")
     mode = st.radio("Mode", ["Sequence (a_n)", "Infinite series (Σ a_n)"], horizontal=True)
     formula = st.text_input("Enter any formula in n", value="(n**2 + 1) / (2*n**2 - n + 3)")
@@ -1219,41 +1201,47 @@ def ollama_tutor_page(provider, base_url, api_key, model):
         )
         prompt = f"Mode: {mode}\nFormula: a_n = {formula}\nQuestion: {question}"
         with st.spinner(f"Querying {provider}..."):
-            reply = llm_explain(provider, base_url, api_key, model, prompt, system)
+            reply = llm_explain(provider, api_key, model, prompt, system)
         render_llm_reply(reply)
 
 
+def math_background():
+    """A repeating SVG tile of coloured maths symbols."""
+    items = [("∑", 30, 60, 46, "#6a1b9a", -12), ("π", 150, 40, 36, "#00695c", 10),
+             ("∫", 270, 75, 54, "#c2410c", 8), ("∞", 70, 160, 44, "#1565c0", -8),
+             ("√x", 200, 140, 32, "#ad1457", 12), ("lim", 300, 190, 28, "#2e7d32", -10),
+             ("ε", 25, 265, 40, "#c2410c", 14), ("∀", 130, 240, 34, "#1565c0", -15),
+             ("aₙ", 235, 265, 34, "#6a1b9a", 6), ("∂", 320, 310, 40, "#00695c", -6),
+             ("Δ", 80, 335, 32, "#ad1457", 9), ("∃", 180, 345, 30, "#2e7d32", -9)]
+    text = "".join(f'<text x="{x}" y="{y}" font-size="{size}" fill="{c}" opacity=".22" '
+                   f'font-family="serif" transform="rotate({r} {x} {y})">{ch}</text>'
+                   for ch, x, y, size, c, r in items)
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="360" height="360">{text}</svg>'
+    return "data:image/svg+xml," + urllib.parse.quote(svg)
+
+
+st.markdown(DASH_STYLE.replace("MATH_BG", math_background()), unsafe_allow_html=True)
+
 with st.sidebar:
-    page = st.radio("Section", ["Dashboard", "Theory", "Sequences", "Infinite series", "Ollama tutor"], key="page")
+    page = st.radio("Section", ["Dashboard", "Theory", "Sequences", "Infinite series", "AI tutor"], key="page")
     st.divider()
-    llm_provider = st.selectbox(
-        "LLM provider",
-        ["Ollama (local)", "Google AI Studio (Gemini API)", "Groq (free tier)", "OpenRouter (free)"],
-    )
-    default_model = {
-        "Ollama (local)": "llama3.2:latest",
-        "Google AI Studio (Gemini API)": "gemini-3.8-flash",
-        "Groq (free tier)": "openai/gpt-oss-20b",
-        "OpenRouter (free)": "openrouter/free",
-    }[llm_provider]
-    ollama_url = st.text_input("Endpoint URL", "http://localhost:11434")
-    ollama_model = st.text_input("Model", default_model)
-    llm_api_key = st.text_input("API key", type="password")
+    llm_provider = st.selectbox("AI provider (open-weight models)", list(PROVIDERS))
+    llm_model = st.text_input("Model", PROVIDERS[llm_provider][1], key="model" + llm_provider)
+    llm_api_key = st.text_input("API key (optional if saved in secrets)", type="password",
+                                key="key" + llm_provider)
 
 if page == "Dashboard":
     dashboard()
 elif page == "Theory":
     theory_page()
-elif page == "Ollama tutor":
-    ollama_tutor_page(llm_provider, ollama_url, llm_api_key, ollama_model)
+elif page == "AI tutor":
+    ai_tutor_page(llm_provider, llm_api_key, llm_model)
 else:
     is_seq = page == "Sequences"
-    st.markdown(DASH_STYLE, unsafe_allow_html=True)
-    background = ("#ffe0cc,#ffd6e7,#fff4c2,#ffe3d1" if is_seq else
-                  "#c9f0ff,#d4f8e8,#dfe6ff,#c8f4f4")
+    tint = "#fff8f3" if is_seq else "#f2fbfc"
     plate = "#bf360c,#ad1457,#6a1b9a" if is_seq else "#01579b,#00695c,#283593"
     st.markdown(f"""<style>
-    [data-testid="stAppViewContainer"] {{background-image:linear-gradient(135deg,{background});}}
+    [data-testid="stAppViewContainer"] {{background-color:{tint};}}
     .plate {{background-image:linear-gradient(270deg,{plate});}}
     </style>""", unsafe_allow_html=True)
     title, subtitle = (("Give me a sequence",
@@ -1295,9 +1283,8 @@ else:
                 with st.spinner(f"Asking {llm_provider}..."):
                     reply = llm_explain(
                         llm_provider,
-                        ollama_url,
                         llm_api_key,
-                        ollama_model,
+                        llm_model,
                         prompt,
                         "You are a precise real analysis tutor. Use LaTeX symbols clearly.",
                     )
@@ -1305,3 +1292,8 @@ else:
         except Exception as err:
             st.error("This could not be calculated.")
             st.caption(str(err))
+
+if page == "Dashboard":
+    st.markdown('<div class="credit">✨ Imagined by Dr. Wajid Shaikh ✨<br>'
+                'where one idea and a helping hand from AI converge ∎</div>',
+                unsafe_allow_html=True)
