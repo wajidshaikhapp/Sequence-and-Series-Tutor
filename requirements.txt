@@ -1,0 +1,5 @@
+mpmath
+numpy
+plotly
+streamlit
+sympy
